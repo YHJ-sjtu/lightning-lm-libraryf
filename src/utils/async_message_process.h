@@ -5,6 +5,8 @@
 #pragma once
 
 #include <glog/logging.h>
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <limits>
@@ -70,10 +72,13 @@ class AsyncMessageProcess {
     std::condition_variable cv_msg_;
     std::condition_variable cv_idle_;
     bool processing_ = false;
-    struct Entry { T message; size_t bytes; };
+    using Clock = std::chrono::steady_clock;
+    struct Entry { T message; size_t bytes; Clock::time_point queued; };
     std::deque<Entry> msg_buffer_;
     size_t queued_bytes_ = 0;
     size_t max_bytes_ = std::numeric_limits<size_t>::max();
+    size_t peak_count_ = 0, peak_bytes_ = 0, dropped_ = 0, completed_ = 0;
+    double max_wait_ms_ = 0., total_wait_ms_ = 0.;
     bool exit_flag_ = false;
     size_t max_size_ = 40;
     std::string name_;
@@ -119,7 +124,11 @@ void AsyncMessageProcess<T>::ProcLoop() {
         processing_ = true;
         lock.unlock();
 
+        const double wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - entry.queued).count();
+        max_wait_ms_ = std::max(max_wait_ms_, wait_ms);
+        total_wait_ms_ += wait_ms;
         custom_func_(entry.message);
+        ++completed_;
         lock.lock();
         processing_ = false;
         cv_idle_.notify_all();
@@ -142,6 +151,7 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
     }
 
     if (bytes > max_bytes_ || max_size_ == 0) {
+        ++dropped_;
         LOG(ERROR) << name_ << " queue overflow: message exceeds queue limit";
         return;
     }
@@ -154,8 +164,11 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg, size_t bytes) {
     }
     if (dropped) LOG(ERROR) << name_ << " queue overflow: dropped " << dropped
                             << " oldest messages; reduce input rate or processing load";
-    msg_buffer_.push_back({msg, bytes});
+    dropped_ += dropped;
+    msg_buffer_.push_back({msg, bytes, Clock::now()});
     queued_bytes_ += bytes;
+    peak_count_ = std::max(peak_count_, msg_buffer_.size());
+    peak_bytes_ = std::max(peak_bytes_, queued_bytes_);
     cv_msg_.notify_one();
 }
 
@@ -169,6 +182,12 @@ void AsyncMessageProcess<T>::Quit() {
 
     if (proc_.joinable()) {
         proc_.join();
+        // The payload limits and high water marks exclude the in-flight
+        // callback. Latency ends on dequeue, in the steady clock domain.
+        LOG(INFO) << name_ << " queue summary: completed=" << completed_ << " dropped=" << dropped_
+                  << " peak_count=" << peak_count_ << " peak_bytes=" << peak_bytes_
+                  << " mean_wait_ms=" << total_wait_ms_ / std::max<size_t>(1, completed_)
+                  << " max_wait_ms=" << max_wait_ms_;
     }
 }
 

@@ -90,7 +90,8 @@ class ESKF {
     }
 
     /// IMU预测
-    void Predict(const double& dt, const ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce);
+    void Predict(const double& dt, const ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce,
+                 const Vec3d* measured_up = nullptr);
 
     /// 自定义模型更新
     void Update(ObsType obs, const double& R);

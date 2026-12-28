@@ -9,6 +9,9 @@
 #include "utils/pointcloud_utils.h"
 
 #include <pcl/common/transforms.h>
+#include "core/loop_closing/submap_registration.h"
+#include "core/types/edge_se3_prior.h"
+#include "core/robust_kernel/huber.h"
 #include <pcl/registration/ndt.h>
 
 #include "core/opti_algo/algo_select.h"
@@ -31,8 +34,24 @@ void LoopClosing::Init(const std::string yaml_path) {
     miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
     config.incremental_mode_ = true;
+    if (!yaml_path.empty()) {
+        const auto cfg = YAML::LoadFile(yaml_path);
+        local_loops_ = cfg["fasterlio"]["lidar_type"].as<int>(0) == 3 &&
+                       cfg["loop_closing"]["local_registration"].as<bool>(false);
+    }
+    // Keep the order of normal-equation accumulation fixed. The corrected
+    // poses also seed subsequent registrations, so small changes can propagate.
+    if (local_loops_) config.parallel_ = false;
     optimizer_ = miao::SetupOptimizer<6, 3>(config);
 
+    if (local_loops_) {
+        // The SE3 edge uses the imaginary quaternion part (~half the angle).
+        options_.rk_loop_th_ = 12.6;
+        options_.motion_trans_noise_ = 0.075;
+        options_.motion_rot_noise_ = 0.004;
+        options_.loop_trans_noise_ = 0.045;
+        options_.loop_rot_noise_ = 0.0025;
+    }
     info_motion_.setIdentity();
     info_motion_.block<3, 3>(0, 0) =
         Mat3d::Identity() * 1.0 / (options_.motion_trans_noise_ * options_.motion_trans_noise_);
@@ -82,6 +101,12 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     }
 
     cur_kf_ = kf;
+    if (local_loops_ && last_kf_) {
+        // The asynchronous consumer may have optimised earlier poses since
+        // the producer created this keyframe.
+        const SE3 step = last_kf_->GetLIOPose().inverse() * kf->GetLIOPose();
+        kf->SetOptPose(last_kf_->GetOptPose() * step);
+    }
     all_keyframes_.emplace_back(kf);
 
     // 检测回环候选
@@ -114,6 +139,11 @@ void LoopClosing::DetectLoopCandidates() {
         return;
     }
 
+    if (local_loops_) {
+        SearchLocalLoops();
+        if (!candidates_.empty()) last_attempt_kf_ = cur_kf_;
+        return;
+    }
     for (auto kf : kfs_mapping) {
         if (check_first != nullptr && abs(int(kf->GetID() - check_first->GetID())) <= options_.min_id_interval_) {
             // 同条轨迹内，跳过一定的ID区间
@@ -170,7 +200,37 @@ void LoopClosing::ComputeLoopCandidates() {
     candidates_.swap(succ_candidates);
 }
 
+void LoopClosing::SearchLocalLoops() {
+    // Search in the corrected frame. Prefer the closest view of a historical
+    // neighbourhood, and keep an exclusion interval around a selected view.
+    const uint64_t current = cur_kf_->GetID();
+    std::vector<std::pair<double, uint64_t>> eligible;
+    const auto pose = cur_kf_->GetOptPose();
+    for (const auto &kf : all_keyframes_) {
+        if (current - kf->GetID() < static_cast<uint64_t>(options_.closest_id_th_)) break;
+        const double distance = (kf->GetOptPose().translation() - pose.translation()).norm();
+        if (distance < options_.max_range_) eligible.emplace_back(distance, kf->GetID());
+    }
+    std::sort(eligible.begin(), eligible.end());
+    for (const auto &candidate : eligible) {
+        const auto id = candidate.second;
+        const bool crowded = std::any_of(candidates_.begin(), candidates_.end(), [&](const LoopCandidate &other) {
+            return std::max(id, other.idx1_) - std::min(id, other.idx1_) <=
+                   static_cast<uint64_t>(options_.min_id_interval_);
+        });
+        if (crowded) continue;
+        candidates_.emplace_back(id, current);
+        if (candidates_.size() == 2) break;
+    }
+}
+
 void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
+    if (local_loops_) {
+        RegisterSubmaps(all_keyframes_, options_.max_range_, c, [this, &c](const SE3& best, const SE3& other) {
+            return SeparatesModes(c, best, other);
+        });
+        return;
+    }
     LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
     const int submap_idx_range = 40;
     auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
@@ -262,6 +322,15 @@ void LoopClosing::PoseOptimization() {
 
     optimizer_->AddVertex(v);
     kf_vert_.emplace_back(v);
+    if (local_loops_ && kf_vert_.size() == 1) {
+        // Fix only the unobservable global gauge, without removing a
+        // vertex from the incremental block layout.
+        auto prior = std::make_shared<miao::EdgeSE3Prior>();
+        prior->SetVertex(0, v);
+        prior->SetMeasurement(v->Estimate());
+        prior->SetInformation(Mat6d::Identity() * 1e5);
+        optimizer_->AddEdge(prior);
+    }
 
     /// 上一个关键帧的运动约束
     /// TODO 3D激光最好是跟前面多个帧都有关联
@@ -298,9 +367,15 @@ void LoopClosing::PoseOptimization() {
         e->SetMeasurement(c.Tij_);
         e->SetInformation(info_loops_);
 
-        auto rk = std::make_shared<miao::RobustKernelCauchy>();
-        rk->SetDelta(options_.rk_loop_th_);
-        e->SetRobustKernel(rk);
+        if (local_loops_) {
+            auto rk = std::make_shared<miao::RobustKernelHuber>();
+            rk->SetDelta(std::sqrt(options_.rk_loop_th_));
+            e->SetRobustKernel(rk);
+        } else {
+            auto rk = std::make_shared<miao::RobustKernelCauchy>();
+            rk->SetDelta(options_.rk_loop_th_);
+            e->SetRobustKernel(rk);
+        }
 
         optimizer_->AddEdge(e);
         edge_loops_.emplace_back(e);
@@ -315,6 +390,7 @@ void LoopClosing::PoseOptimization() {
         return;
     }
 
+    if (local_loops_) UpdateHeading();
     optimizer_->InitializeOptimization();
     optimizer_->SetVerbose(false);
 
@@ -334,7 +410,9 @@ void LoopClosing::PoseOptimization() {
             continue;
         }
 
-        if (!std::isfinite(e->Chi2()) || e->Chi2() > e->GetRobustKernel()->Delta()) {
+        if (local_loops_) LOG(INFO) << "Loop check " << e->GetVertex(0)->GetId() << " -> "
+                                    << e->GetVertex(1)->GetId() << " chi2 " << e->Chi2();
+        if (!std::isfinite(e->Chi2()) || e->Chi2() > options_.rk_loop_th_) {
             e->SetLevel(1);
             rejected = true;
             cnt_outliers++;

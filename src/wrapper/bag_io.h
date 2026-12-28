@@ -95,6 +95,10 @@ class RosbagIO {
 
             IMUPtr imu = std::make_shared<IMU>();
             imu->timestamp = ToSec(msg->header.stamp);
+            if (msg->orientation_covariance[0] >= 0) {
+                const auto &q = msg->orientation;
+                imu->SetAttitude(q.x, q.y, q.z, q.w);
+            }
 
             /// NOTE: 如果需要乘重力，请修改此处
             imu->linear_acceleration =

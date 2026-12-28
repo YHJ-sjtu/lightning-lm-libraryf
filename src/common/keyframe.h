@@ -19,14 +19,16 @@ class Keyframe {
     using Ptr = std::shared_ptr<Keyframe>;
 
     Keyframe() {}
-    Keyframe(unsigned long id, CloudPtr cloud, NavState state)
-        : id_(id), cloud_(cloud), state_(state), pose_lio_(state.GetPose()) {
+    Keyframe(unsigned long id, CloudPtr cloud, NavState state, const Vec4d& attitude = Vec4d::Zero())
+        : id_(id), cloud_(cloud), pose_lio_(state.GetPose()), state_(state), attitude_(attitude) {
         timestamp_ = state_.timestamp_;
         pose_opt_ = pose_lio_;
     }
 
     unsigned long GetID() const { return id_; }
     CloudPtr GetCloud() const { return cloud_; }
+    double GetTimestamp() const { return timestamp_; }
+    const Vec4d& GetAttitude() const { return attitude_; }
 
     SE3 GetLIOPose() {
         UL lock(data_mutex_);
@@ -72,6 +74,7 @@ class Keyframe {
     SE3 pose_opt_;  // 后端优化后的pose
 
     NavState state_;  // 卡尔曼滤波器状态
+    Vec4d attitude_ = Vec4d::Zero();  // Optional driver xyzw at the scan end, immutable after creation.
 };
 
 }  // namespace lightning

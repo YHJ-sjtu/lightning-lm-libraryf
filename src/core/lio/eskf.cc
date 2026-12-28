@@ -6,7 +6,8 @@
 
 namespace lightning {
 
-void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce) {
+void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce,
+                   const Vec3d* measured_up) {
     Eigen::Matrix<double, 24, 1> f_ = x_.get_f(gyro, acce);  // 调用get_f 获取 速度 角速度 加速度
     Eigen::Matrix<double, 24, 23> f_x_ = x_.df_dx(acce);
 
@@ -20,6 +21,15 @@ void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3
         f_.segment<3>(12).setZero();
         f_x_.block<3, 23>(12, 0).setZero();
         f_w_.block<3, 3>(18, 9).setZero();
+    } else if (measured_up) {
+        // The driver's roll and pitch give a body-frame gravity observation.
+        // Apply it to specific force, never to the estimated orientation or
+        // height. For a=R(f-u-ba), the attitude Jacobian uses f-u-ba and
+        // there is no additional derivative through map-frame gravity.
+        const Vec3d linear = acce - *measured_up - x_.ba_;
+        f_.segment<3>(12) = x_.rot_ * linear;
+        f_x_.block<3, 3>(12, 3) = -x_.rot_.matrix() * SO3::hat(linear);
+        f_x_.block<3, 2>(12, 21).setZero();
     }
 
     NavState x_before = x_;
@@ -225,10 +235,15 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
             K_H = K * h_x_cur;
         } else {
             /// 纯雷达观测
-            double R_inv = 1.0 / (R * dof_measurement);
-
-            // HTRH = H^T R^-1 H
-            Eigen::Matrix<double, 12, 12> HTH = custom_obs_model_.h_x_.transpose() * custom_obs_model_.h_x_;
+            // Sum each column pair in the same order, without a cache-size-
+            // dependent GEMM split or a dense 23 by number-of-returns gain.
+            const auto& H = custom_obs_model_.h_x_;
+            Eigen::Matrix<double, 12, 12> HTH;
+            Eigen::Matrix<double, 12, 1> HTr;
+            for (int j = 0; j < 12; ++j) {
+                HTr[j] = H.col(j).dot(custom_obs_model_.residual_);
+                for (int i = 0; i <= j; ++i) HTH(j, i) = HTH(i, j) = H.col(i).dot(H.col(j));
+            }
 
             CovType P_temp = (P_ / R).inverse();  // P阵上面已经更新
             P_temp.block<12, 12>(0, 0) += HTH;    // Q in (38)
@@ -236,7 +251,7 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
 
             // Q*H^T * R^-1 * r = K * r
             // <-- K ----->
-            K_r = Q_inv.template block<23, 12>(0, 0) * custom_obs_model_.h_x_.transpose() * custom_obs_model_.residual_;
+            K_r = Q_inv.template block<23, 12>(0, 0) * HTr;
 
             // K_H = Q^-1 H^T R^-1 H
             //       <--  K     ->

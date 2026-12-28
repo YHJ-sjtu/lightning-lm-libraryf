@@ -47,7 +47,7 @@ class PointCloudPreprocess {
     void RoboSenseHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
     void VelodyneHandler(const sensor_msgs::msg::PointCloud2 ::SharedPtr &msg);
 
-    PointCloudType cloud_full_, cloud_out_;
+    PointCloudType cloud_out_;
 
     LidarType lidar_type_ = LidarType::AVIA;
     int point_filter_num_ = 1;

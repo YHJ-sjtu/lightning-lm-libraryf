@@ -14,19 +14,20 @@ fasterlio:
   point_filter_num: 6
   max_iteration: 4
   filter_size_scan: 0.5
-  filter_size_map: 0.5
+  filter_size_map: 0.32
   ivox_grid_resolution: 0.5
   ivox_nearby_type: 18
   esti_plane_threshold: 0.1
   use_aa: false
-  imu_filter: true
+  imu_filter: false
+  use_reflectance: false
   motion_model: inertial
   kf_dis_th: 2.0
   kf_angle_th: 15.0
   acc_cov: 0.1
-  gyr_cov: 0.1
+  gyr_cov: 0.0005
   b_acc_cov: 0.0001
-  b_gyr_cov: 0.0001
+  b_gyr_cov: 0.0000001
   extrinsic_est_en: false
   extrinsic_T:
   - 0
@@ -59,13 +60,15 @@ system:
   map_path: ./data/new_map/
   pub_tf: true
 loop_closing:
-  loop_kf_gap: 20
+  local_registration: true
+  loop_kf_gap: 5
+  loop_retry_kf_gap: 2
   min_id_interval: 20
   closest_id_th: 20
-  max_range: 60.0
+  max_range: 20.0
   ndt_score_th: 0.6
   with_height: false
-  optimize_on_every_keyframe: true
+  optimize_on_every_keyframe: false
 lidar_loc:
   enable_parking_static: true
   enable_icp_adjust: false

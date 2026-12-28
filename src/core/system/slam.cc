@@ -105,6 +105,10 @@ bool SlamSystem::Init(const std::string& yaml_path) {
                 console::ReceivedImu();
                 IMUPtr imu = std::make_shared<IMU>();
                 imu->timestamp = ToSec(msg->header.stamp);
+                if (msg->orientation_covariance[0] >= 0) {
+                    const auto &q = msg->orientation;
+                    imu->SetAttitude(q.x, q.y, q.z, q.w);
+                }
                 imu->linear_acceleration =
                     Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
                 imu->angular_velocity =
@@ -199,7 +203,10 @@ bool SlamSystem::SaveMap(const std::string& path) {
         }
     }
 
-    // auto global_map_no_loop = lio_->GetGlobalMap(true);
+    if (lio_->FlushKeyframe()) {
+        HandleLidarResult(false);
+        if (lc_) lc_->WaitUntilIdle();
+    }
     auto global_map = lio_->GetGlobalMap(!options_.with_loop_closing_);
     if (!global_map || global_map->empty()) return false;
     // auto global_map_raw = lio_->GetGlobalMap(!options_.with_loop_closing_, false, 0.1);
@@ -284,7 +291,9 @@ void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
     ++imu_messages_;
     if (!options_.online_mode_) console::ReceivedImu();
     lio_->ProcessIMU(imu);
-    if (options_.online_mode_) ProcessBufferedLidar(true);
+    // The final scan may become ready after the last LiDAR callback.
+    // Release it on the covering IMU in both playback and live operation.
+    ProcessBufferedLidar(true);
 }
 
 void SlamSystem::ProcessLidar(const sensor_msgs::msg::PointCloud2::SharedPtr& cloud) {

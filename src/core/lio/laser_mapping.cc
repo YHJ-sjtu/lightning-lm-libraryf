@@ -6,12 +6,35 @@
 #include "core/lightning_math.hpp"
 #include "laser_mapping.h"
 #include "core/lio/imu_processing.hpp"
+#include "core/loop_closing/submap_registration.h"
 #include "ui/pangolin_window.h"
 #include "wrapper/ros_utils.h"
 #include "utils/console.h"
 #include "utils/pointcloud_utils.h"
 
 namespace lightning {
+namespace {
+// Treat the spread of the local returns as part of the measurement noise.
+// A single inconsistent return can reduce influence, never veto the plane.
+float ReflectanceWeight(float value, const PointVector &near) {
+    if (!(value > 0) || !std::isfinite(value)) return 1;
+    float mean = 0, m2 = 0;
+    int count = 0;
+    for (const auto &p : near) {
+        if (!(p.intensity > 0) || !std::isfinite(p.intensity)) continue;
+        float d = p.intensity - mean;
+        mean += d / ++count;
+        m2 += d * (p.intensity - mean);
+    }
+    if (count < 3) return 1;
+    // Only stable local patches carry a useful intensity comparison.
+    const float noise = 2.f + 0.16f * mean;
+    if (m2 > (count - 1) * noise * noise || mean > 240 || value > 240) return 1;
+    const float variance = noise * noise + m2 / (count - 1);
+    const float delta = value - mean;
+    return std::sqrt(0.2f + 0.8f * variance / (variance + delta * delta));
+}
+}  // namespace
 
 NavState LaserMapping::GetIMUState() const {
     if (p_imu_->IsIMUInited() && !flg_first_scan_) {
@@ -68,14 +91,20 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         lidar_type = yaml["fasterlio"]["lidar_type"].as<int>();
         preprocess_->NumScans() = yaml["fasterlio"]["scan_line"].as<int>();
         preprocess_->PointFilterNum() = yaml["fasterlio"]["point_filter_num"].as<int>();
+        if (preprocess_->PointFilterNum() < 1) {
+            LOG(ERROR) << "point_filter_num must be positive";
+            return false;
+        }
         extrinsic_est_en_ = yaml["fasterlio"]["extrinsic_est_en"].as<bool>();
         extrinT_ = yaml["fasterlio"]["extrinsic_T"].as<std::vector<double>>();
         extrinR_ = yaml["fasterlio"]["extrinsic_R"].as<std::vector<double>>();
 
         ivox_options_.resolution_ = yaml["fasterlio"]["ivox_grid_resolution"].as<float>();
         ivox_nearby_type = yaml["fasterlio"]["ivox_nearby_type"].as<int>();
+        use_reflectance_ = lidar_type == 3 && yaml["fasterlio"]["use_reflectance"].as<bool>(false);
         use_aa_ = yaml["fasterlio"]["use_aa"].as<bool>();
-        // Preserve the historical default, but honor the Mid360 preset's raw IMU setting.
+        p_imu_->SetTimedSweeps(lidar_type == 3);
+        // Preserve the historical filter default for older presets.
         p_imu_->SetUseIMUFilter(yaml["fasterlio"]["imu_filter"].as<bool>(true));
         const auto motion_model = yaml["fasterlio"]["motion_model"].as<std::string>("inertial");
         if (motion_model != "inertial" && motion_model != "constant_velocity") {
@@ -161,7 +190,7 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
         /// 更新最新imu状态
         const double dt = timestamp - kf_imu_.GetX().timestamp_;
         if (dt > 0) {
-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+            p_imu_->PredictInterval(kf_imu_, dt, *imu, imu->angular_velocity, imu->linear_acceleration);
             kf_imu_.SetTime(timestamp);
         }
 
@@ -177,6 +206,7 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
 
     imu_buffer_.emplace_back(imu);
     if (imu_buffer_.size() > 2000) {
+        ++imu_overflow_;
         imu_buffer_.pop_front();
         LOG_EVERY_N(ERROR, 200) << "IMU synchronization queue overflow: check LiDAR input and timestamps";
     }
@@ -194,6 +224,7 @@ bool LaserMapping::Run(bool quiet_sync) {
 }
 
 bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
+    ++synchronized_;
     measures_ = input;
     lidar_end_time_ = measures_.lidar_end_time_;
     // Snapshot before ImuProcess sorts and deskews the shared cloud in place.
@@ -203,15 +234,44 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
     const bool imu_was_initialized = p_imu_->IsIMUInited();
     p_imu_->Process(measures_, kf_, scan_undistort_);
 
-    if (scan_undistort_->empty() || (scan_undistort_ == nullptr)) {
+    if (!scan_undistort_ || scan_undistort_->empty()) {
+        if (imu_was_initialized) ++empty_;
+        else ++initializing_;
         if (imu_was_initialized) LOG(WARNING) << "No point, skip this scan!";
         else LOG(INFO) << "Initializing IMU; waiting for the first deskewed scan";
         return false;
     }
 
-    /// the first scan
-    if (flg_first_scan_) {
-        LOG(INFO) << "first scan pts: " << scan_undistort_->size();
+    const double gap = lidar_end_time_ - last_correction_;
+    const bool interrupted = !kf_.ConstantVelocity() && last_correction_ > 0.
+                             && gap > std::max(.42, .16 * std::max(1, skip_lidar_num_));
+    bool new_seed = flg_first_scan_;
+    if (interrupted && !new_seed) {
+        auto prediction = kf_.GetX();
+        const SE3 sensor(prediction.offset_R_lidar_, prediction.offset_t_lidar_);
+        SE3 pose = prediction.GetPose() * sensor;
+        if (AlignAfterGap(recovery_scans_, scan_undistort_, gap, pose)) {
+            const SE3 corrected = pose * sensor.inverse();
+            const Vec3d motion = corrected.translation() - state_point_.pos_;
+            const Vec3d turn = (state_point_.rot_.inverse() * corrected.so3()).log();
+            prediction.vel_ = state_point_.rot_ * SO3::exp(.5 * turn) *
+                              (state_point_.rot_.inverse() * (motion / gap));
+            prediction.pos_ = corrected.translation();
+            prediction.rot_ = corrected.so3();
+            kf_.ChangeX(prediction);
+            ++relocked_;
+            LOG(INFO) << "Relocked after " << gap << " seconds";
+        } else if (p_imu_->RestartLocalMap()) {
+            LOG(WARNING) << "Local registration unavailable after " << gap << " seconds, reseeding";
+            ivox_ = std::make_shared<IVoxType>(ivox_options_);
+            recovery_scans_.clear();
+            new_seed = true;
+        }
+    }
+    if (new_seed) {
+        ++seeds_;
+        pending_scan_.reset();
+        LOG(INFO) << "Local map seed points: " << scan_undistort_->size();
 
         state_point_ = kf_.GetX();
         scan_down_world_->resize(scan_undistort_->size());
@@ -223,6 +283,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         first_lidar_time_ = measures_.lidar_end_time_;
         state_point_.timestamp_ = lidar_end_time_;
         flg_first_scan_ = false;
+        last_correction_ = lidar_end_time_;
         UpdateIMUPrediction();
         return true;
     }
@@ -231,7 +292,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         skip_lidar_cnt_++;
         skip_lidar_cnt_ = skip_lidar_cnt_ % skip_lidar_num_;
 
-        if (skip_lidar_cnt_ != 0) {
+        if (skip_lidar_cnt_ != 0 && !interrupted) {
+            ++skipped_;
             /// 更新UI中的内容
             if (ui_) {
                 ui_->UpdateNavState(kf_.GetX());
@@ -258,6 +320,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
 
     int cur_pts = scan_down_body_->size();
     if (cur_pts < 5) {
+        ++sparse_;
         LOG(WARNING) << "Too few points, skip this scan!" << scan_undistort_->size() << ", " << scan_down_body_->size();
         return false;
     }
@@ -271,6 +334,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
 
     scan_down_world_->resize(cur_pts);
     nearest_points_.resize(cur_pts);
+    if (preprocess_->GetLidarType() == LidarType::ROBOSENSE)
+        motion_.Predict(*scan_down_body_, kf_.GetX(), lidar_end_time_);
 
     Timer::Evaluate(
         [&, this]() {
@@ -282,6 +347,8 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
             auto old_state = kf_.GetX();
 
             kf_.Update(ESKF::ObsType::LIDAR, 1e-3);
+            ++updates_;
+            if (effect_feat_num_ == 0) ++unmatched_;
             state_point_ = kf_.GetX();
 
             if (keep_first_imu_estimation_ && all_keyframes_.size() < 5 &&
@@ -297,12 +364,29 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
 
             // LOG(INFO) << "old yaw: " << old_state.rot_.angleZ() << ", new: " << state_point_.rot_.angleZ();
 
+            LOG(INFO) << "LIO correction " << std::fixed << std::setprecision(9) << lidar_end_time_
+                      << " " << state_point_.pos_.transpose() << " " << state_point_.rot_.unit_quaternion().coeffs().transpose()
+                      << " " << state_point_.vel_.transpose() << " " << state_point_.bg_.transpose()
+                      << " " << state_point_.ba_.transpose() << " " << state_point_.grav_.vec_.transpose()
+                      << " " << delta.translation().transpose() << " " << delta.so3().log().transpose()
+                      << " " << effect_feat_num_;
+            if (effect_feat_num_ > 0) p_imu_->UpdateVelocity(state_point_);
             state_point_.timestamp_ = measures_.lidar_end_time_;
             euler_cur_ = state_point_.rot_;
             pos_lidar_ = state_point_.pos_ + state_point_.rot_ * state_point_.offset_t_lidar_;
         },
         "IEKF Solve and Update");
 
+    last_correction_ = lidar_end_time_;
+    motion_.Correct(state_point_);
+    if (!kf_.ConstantVelocity() && effect_feat_num_ > 0) {
+        const SE3 sensor = state_point_.GetPose() * SE3(state_point_.offset_R_lidar_, state_point_.offset_t_lidar_);
+        if (recovery_scans_.empty() || (sensor.translation() - recovery_scans_.back().first.translation()).norm() > .32 ||
+            (sensor.so3().inverse() * recovery_scans_.back().first.so3()).log().norm() > .10) {
+            recovery_scans_.emplace_back(sensor, scan_undistort_);
+            if (recovery_scans_.size() > 8) recovery_scans_.pop_front();
+        }
+    }
     // update local map
     Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
 
@@ -310,17 +394,32 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
               << " Map grid num: " << ivox_->NumValidGrids() << " effect num : " << effect_feat_num_;
     console::Odometry(cur_pts, effect_feat_num_, state_point_.pos_.x(), state_point_.pos_.y(), state_point_.pos_.z());
 
+    pending_scan_.reset();
+    scan_attitude_.setZero();
+    if (options_.is_in_slam_mode_ && preprocess_->GetLidarType() == LidarType::ROBOSENSE && effect_feat_num_ > 0) {
+        pending_scan_ = scan_undistort_;
+        // Bind the cue to this corrected scan (also used by FlushKeyframe).
+        // Integrate only the fraction past the final available sample.
+        if (!measures_.imu_.empty()) {
+            const auto& last = *measures_.imu_.back();
+            const double dt = lidar_end_time_ - last.timestamp;
+            if (dt >= 0. && dt <= .055 && !last.attitude.isZero() && last.angular_velocity.allFinite()) {
+                const SO3 cue = SO3(Quatd(last.attitude)) * SO3::exp(dt * (last.angular_velocity - state_point_.bg_));
+                scan_attitude_ = cue.unit_quaternion().coeffs();
+            }
+        }
+    }
     /// keyframes
     if (last_kf_ == nullptr) {
-        MakeKF();
+        MakeKF(scan_undistort_);
     } else {
         SE3 last_pose = last_kf_->GetLIOPose();
         SE3 cur_pose = state_point_.GetPose();
         if ((last_pose.translation() - cur_pose.translation()).norm() > options_.kf_dis_th_ ||
             (last_pose.so3().inverse() * cur_pose.so3()).log().norm() > options_.kf_angle_th_) {
-            MakeKF();
+            MakeKF(scan_undistort_);
         } else if (!options_.is_in_slam_mode_ && (state_point_.timestamp_ - last_kf_->GetState().timestamp_) > 2.0) {
-            MakeKF();
+            MakeKF(scan_undistort_);
         }
     }
 
@@ -342,14 +441,24 @@ void LaserMapping::UpdateIMUPrediction() {
     for (const auto &imu : imu_buffer_) {
         const double dt = imu->timestamp - kf_imu_.GetX().timestamp_;
         if (dt > 0) {
-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+            p_imu_->PredictInterval(kf_imu_, dt, *imu, imu->angular_velocity, imu->linear_acceleration);
             kf_imu_.SetTime(imu->timestamp);
         }
     }
 }
 
-void LaserMapping::MakeKF() {
-    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, scan_undistort_, state_point_);
+bool LaserMapping::FlushKeyframe() {
+    if (!pending_scan_ || !last_kf_ || state_point_.timestamp_ <= last_kf_->GetState().timestamp_) return false;
+    // A stopped sensor does not produce new keyframes on repeated saves.
+    const SE3 step = last_kf_->GetLIOPose().inverse() * state_point_.GetPose();
+    if (step.translation().norm() < .5 * filter_size_map_min_ && step.so3().log().norm() < .05) return false;
+    MakeKF(pending_scan_);
+    return true;
+}
+
+void LaserMapping::MakeKF(const CloudPtr& scan) {
+    Keyframe::Ptr kf = std::make_shared<Keyframe>(kf_id_++, scan, state_point_, scan_attitude_);
+    pending_scan_.reset();
 
     if (last_kf_) {
         // LOG(INFO) << "last kf lio: " << last_kf_->GetLIOPose().translation().transpose()
@@ -383,20 +492,27 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
         [&, this]() {
             scan_count_++;
             double timestamp = ToSec(msg->header.stamp);
-            if (timestamp < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
-                return;
-            }
-
-            LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
-                      << ", latest imu: " << last_timestamp_imu_;
-
             CloudPtr cloud(new PointCloudType());
             preprocess_->Process(msg, cloud);
-
+            double order = timestamp;
+            if (preprocess_->GetLidarType() == LidarType::ROBOSENSE) {
+                if (cloud->empty()) {
+                    LOG(WARNING) << "RoboSense scan has no valid points";
+                    return;
+                }
+                auto last = std::max_element(cloud->begin(), cloud->end(), [](const PointType &a, const PointType &b) {
+                    return a.timestamp < b.timestamp;
+                });
+                order += last->timestamp * .001;
+            }
+            if (order < last_timestamp_lidar_ ||
+                (order == last_timestamp_lidar_ && preprocess_->GetLidarType() == LidarType::ROBOSENSE)) {
+                LOG(WARNING) << "Discard stale LiDAR scan, dt: " << order - last_timestamp_lidar_;
+                return;
+            }
             lidar_buffer_.push_back(cloud);
             time_buffer_.push_back(timestamp);
-            last_timestamp_lidar_ = timestamp;
+            last_timestamp_lidar_ = order;
         },
         "Preprocess (Standard)");
 }
@@ -449,6 +565,7 @@ void LaserMapping::ProcessPointCloud2(CloudPtr cloud) {
 bool LaserMapping::SyncPackages() {
     // A missing/late IMU stream must not retain clouds indefinitely.
     while (lidar_buffer_.size() > 32) {
+        ++lidar_overflow_;
         lidar_buffer_.pop_front();
         time_buffer_.pop_front();
         lidar_pushed_ = false;
@@ -463,7 +580,15 @@ bool LaserMapping::SyncPackages() {
         measures_.scan_ = lidar_buffer_.front();
         measures_.lidar_begin_time_ = time_buffer_.front();
 
-        if (measures_.scan_->points.size() <= 1) {
+        if (preprocess_->GetLidarType() == LidarType::ROBOSENSE && !measures_.scan_->empty()) {
+            const auto &scan = *measures_.scan_;
+            const auto last = std::max_element(scan.begin(), scan.end(), [](const PointType &a, const PointType &b) {
+                return a.timestamp < b.timestamp;
+            });
+            const double span = last->timestamp * .001;
+            lidar_end_time_ = measures_.lidar_begin_time_ + span;
+            lidar_mean_scantime_ += (span - lidar_mean_scantime_) / ++scan_num_;
+        } else if (measures_.scan_->points.size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
         } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
@@ -630,10 +755,15 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
 
     effect_feat_num_ = 0;
 
+    std::vector<float> weights(cnt_pts, 1.0f);
     corr_pts_.resize(cnt_pts);
     corr_norm_.resize(cnt_pts);
     for (int i = 0; i < cnt_pts; i++) {
         if (point_selected_surf_[i]) {
+            if (use_reflectance_ && scan_down_body_->points[i].getVector3fMap().squaredNorm() > 25.f) {
+                weights[effect_feat_num_] = ReflectanceWeight(scan_down_body_->points[i].intensity, nearest_points_[i]);
+            }
+            weights[effect_feat_num_] *= motion_.Weight(i);
             corr_norm_[effect_feat_num_] = plane_coef_[i];
             corr_pts_[effect_feat_num_] = scan_down_body_->points[i].getVector4fMap();
             corr_pts_[effect_feat_num_][3] = residuals_[i];
@@ -699,8 +829,8 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
                     drho = 1.0 / (1 - res * dsqr_inv);
                 }
 
-                obs.residual_(i) = rho;
-                obs.h_x_.block<1, 12>(i, 0) = obs.h_x_.block<1, 12>(i, 0).eval() * drho;
+                obs.residual_(i) = weights[i] * rho;
+                obs.h_x_.row(i) *= weights[i] * drho;
 
                 // obs.residual_(i) = res;
             });

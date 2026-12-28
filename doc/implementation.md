@@ -50,8 +50,18 @@ match scan points to local planes. A representative residual is
 The IMU predicts motion and enables scan deskewing; LiDAR updates correct pose.
 Loop closure registers revisited keyframes and optimizes the map poses.
 
-For M20, propagation integrates gyro and acceleration:
-`p_dot = v`, `R_dot = R [omega - b_g]x`, `v_dot = R (a - b_a) + g`.
+M20 integrates gyro and acceleration. The inertial model uses
+`p_dot = v`, `R_dot = R [omega - b_g]x` and `v_dot = R (f - b_a) + g`.
+For a short interval with a valid, consistent driver attitude, the frontend
+uses its observation of the upward vector in IMU axes, `u`, at the interval
+midpoint. The acceleration then becomes `R (f - u - b_a)`. The rotation
+Jacobian is `-R [f - u - b_a]x` and the derivative through the map gravity
+state is zero for that prediction. The predicted rotation still integrates
+angular velocity. The original inertial equation handles unavailable or
+inconsistent attitudes. Driver orientation and specific force can share IMU
+noise. The process noise settings are filter weights, with no independence
+guarantee.
+
 Mid360's selected motion model keeps `p_dot = v` and gyro rotation but sets
 `v_dot = 0`. Its translational Jacobian removes acceleration, orientation,
 acceleration-bias, and gravity coupling consistently with that mean; the
@@ -64,18 +74,18 @@ This model does not lock height or remove the need for IMU timestamps/gyro data.
 | File | `config/m20_pro.yaml` | `config/mid360.yaml` |
 | LiDAR type | 3 / RoboSense PointCloud2 | 1 / Livox CustomMsg |
 | Motion model | `inertial` | `constant_velocity` |
-| IMU filtering | true | false |
+| IMU filtering | false | false |
 | Point sampling | every 6th | every 4th |
 | Blind distance | 0.5 m | 0.1 m |
-| Scan / map voxel | 0.5 m / 0.5 m | 0.5 m / 0.5 m |
+| Scan / map voxel | 0.5 m / 0.32 m | 0.5 m / 0.5 m |
 | LIO maximum iterations | 4 | 4 |
 | Keyframe distance / angle | 2 m / 15° | 1 m / 10° |
 | Extrinsic translation | `[0,0,0]` | `[0,0,0.28]` |
 | Extrinsic rotation | identity | identity |
-| Loop keyframe gap / minimum ID interval | 20 / 20 | 20 / 20 |
-| Closest ID threshold / loop range | 20 / 60 m | 50 / 20 m |
+| Loop keyframe gap / minimum ID interval | 5 / 20 | 20 / 20 |
+| Closest ID threshold / loop range | 20 / 20 m | 50 / 20 m |
 | Loop NDT score threshold | 0.6 | 0.6 |
-| Optimize on every keyframe | true | false |
+| Optimize on every keyframe | false | false |
 
 Extrinsics use `p_imu = R_imu_lidar p_lidar + t_imu_lidar`. The Mid360 translation
 belongs to the reference mounting, not the product specification. Calibrate a new
@@ -87,13 +97,71 @@ viewer. Preserve the six pose degrees of freedom across slopes and multi-level
 scenes. Global map tilt alone is not evidence that a height constraint is needed.
 
 The recording presets keep `fasterlio.skip_lidar_num: 0`. New default onboard
-runtime copies use `2` for both M20 and AGX: after initialization, every second
-scan reaches voxel filtering, LiDAR correction and incremental mapping. IMU
-prediction and deskewing still run on each scan before the skip decision. At
-10 Hz input this gives approximately 5 Hz LiDAR corrections, independent of the
+runtime copies use `2` for both M20 and AGX. After initialization, every second
+scan normally reaches voxel filtering, LiDAR correction and incremental mapping.
+IMU prediction and deskewing still run on each scan before the skip decision.
+The first usable inertial registration after interrupted coverage can bypass
+the decimation to resume tracking. At a normal 10 Hz input rate, this gives
+approximately 5 Hz LiDAR corrections, independent of the
 localization map-matching and RViz publication limits. The launcher preserves
 existing runtime YAML and explicit `--config` sampling choices. Sensor calibration
 is unchanged apart from the documented AGX internal-IMU transform.
+
+### Local registration and consistency checks
+
+The historical validation record predates these changes. Recheck both sensor
+families and test new moving routes on the intended hardware. The M20 preset
+uses raw gyro measurements, a 0.32 m local map filter and gyro process and bias
+parameters of 0.0005 and 0.0000001 respectively. Existing onboard runtime
+copies retain their saved values until explicitly replaced.
+
+For the LiDAR correction, column dot products form `HᵀH` and `Hᵀr` directly.
+This avoids a dense gain with a column per return and limits dependence on
+cache-dependent matrix multiplication blocking. Other operations can still
+vary with platform and library versions.
+
+On M20, compact components above a local support surface are compared with
+earlier scans using the inertial prediction before the current correction.
+Consistent apparent motion over at least two earlier observations inflates
+the corresponding point-to-plane variance. The points stay in the keyframe.
+View changes and odometry error can also cause apparent motion.
+
+The optional `fasterlio.use_reflectance` switch defaults to false. When enabled
+on RoboSense, it downweights a point-to-plane match if the return intensity
+disagrees with a low-variance patch beyond 5 m. Both residual and Jacobian
+receive the same factor. Missing, saturated or highly variable measurements
+fall back to geometry. Range and incidence can change measured reflectance.
+
+With `loop_closing.local_registration`, the M20 backend takes up to two
+separated historical neighborhoods in order of 3D proximity. Submaps retain
+sensor extrinsics. Translation votes initialize robust multi-scale 3D
+registration. On weakly constrained surfaces, a second search fits a measured
+local support plane in each neighborhood and correlates structures above it.
+These frames initialize a six-degree registration. No plane is imposed on
+keyframe poses. Fits require distributed support and separation from other
+strong modes.
+
+For competing structural fits, the backend can check two previous accepted
+loops with distinct endpoints. Each comparison joins the old measurement
+to the candidate endpoints by disjoint raw odometry intervals. A first-order
+right-perturbation covariance transports earlier errors through each relative
+motion, including errors caused by rotation over a lever arm. Both cycles
+must support the geometric winner and reject its competitor, with a larger
+margin in at least one cycle. They can share observations, so their scores
+are tested separately. This check never supplies a replacement transform.
+Each surviving registration still requires a converged finite NDT check,
+a score strictly above the configured threshold and graph consistency.
+
+The M20 graph anchors its gauge with a prior on the first pose. Sequential
+normal-equation assembly and propagation from the latest corrected pose keep
+the loop worker independent of producer timing. When at least five previous
+accepted relative rotations agree with a slowly drifting driver heading,
+the graph estimates a median heading drift rate. A robust orientation prior
+uses the measured scatter for heading and a larger scale for tilt. Its
+translation information is zero. Missing attitudes, large disagreement or
+an inadequate set of previous loops disable this cue. No newly proposed
+edge can calibrate its own reference. Geometric aliasing, inaccurate driver
+attitude and large uncorrected odometry drift remain failure modes.
 
 ### Loop rejection and retries
 
@@ -126,22 +194,42 @@ available to DR consumers. Localization inserts the exact scan anchor before
 its first match, then receives subsequent predictions through IMU callbacks.
 Prediction advances from its own timestamp to the next native IMU timestamp.
 After a correction it starts at scan end, avoiding a second integration of the
-partial interval between the preceding IMU sample and scan end. This corrects
-the separate DR predictor; the scan deskewing and LiDAR correction are unchanged.
+partial interval between the preceding IMU sample and scan end. This keeps
+the separate DR predictor aligned with the most recent scan correction.
 
-`LaserMapping::SyncPackages()` buffers LiDAR and IMU independently. It computes
-the scan end from the scan header plus the last retained point's relative time
-(or the mean scan duration for sparse/short scans), waits until the latest IMU
-timestamp covers that end, and consumes IMU samples through it. Deskewing sorts
-points by relative time and propagates/interpolates motion to the scan-end frame.
-The model needs temporal alignment of the measurements, not exact ROS message
-pairing or simultaneous callback execution.
+`LaserMapping::SyncPackages()` buffers LiDAR and IMU independently. For
+RoboSense, both ordering and synchronization use the largest retained point
+time. A header can move backwards while a sweep still delivers newer points.
+An empty sweep or a non-increasing acquisition end cannot advance the queue.
+Other sensors retain header ordering and the last-point or mean-span fallback.
+
+The M20 deskewer retains 350 ms of inertial poses plus the preceding knot.
+It expresses that history in the latest corrected frame, then interpolates
+rotation on SO(3) and position between adjacent knots at each native point
+time. Points before the earliest available knot use its pose. With a gap over
+55 ms between inertial measurements or a sweep interval over 450 ms, the
+inertial mode temporarily uses a short-term body velocity estimate.
+It interpolates a valid attitude pair to the last corrected boundary before
+using relative rotation, with short gyro increments as a fallback. After
+a prolonged correction gap it tries to register the current scan against
+a bounded local history. Only a supported, unambiguous fit revises the
+prediction. When registration fails after a sweep interval over 850 ms, the
+local map can be seeded again while preserving previous keyframes. Unknown
+motion and scene changes during a gap can still cause drift. Empty groups
+cannot reuse a previous cloud.
+
+The normal and sparse voxel filters both set the custom timestamp of each
+centroid to zero after deskewing. A centroid combines multiple returns and has
+no single acquisition time. Raw point offsets and recorded values are unchanged.
 
 M20's PointCloud2 `timestamp` is absolute seconds. The preprocessor subtracts
 the scan header and multiplies by 1000 to obtain milliseconds. Livox
-`offset_time` is divided by 1,000,000 to obtain milliseconds; the scan header is
-the time origin. `CustomMsg.timebase` is not substituted for a wrong header.
-IMU uses `header.stamp`, angular velocity in rad/s, and acceleration in m/s².
+`offset_time` is divided by 1,000,000 to obtain milliseconds. The scan header
+is the time origin. The Livox handler compares with the preceding raw point,
+preserves the sampling phase and tests finite range and the blind distance
+for all retained directions. `CustomMsg.timebase` cannot repair a wrong
+header. IMU uses `header.stamp`, angular velocity in rad/s and acceleration
+in m/s².
 
 Both streams must describe the same physical time base. There is no estimated
 clock offset/drift or generic automatic synchronization service here. Integrated
@@ -151,11 +239,15 @@ their driver/time source. Synchronizing host arrival times or publishing `/clock
 does not correct wrong acquisition times. Playback rate changes scheduling while
 leaving stored sensor timestamps intact.
 
-Rejecting a backwards LiDAR header must preserve cloud/time queue pairing.
-Office and Library F contain 53 and 191 such headers respectively. Count received
-messages separately from processed scans. Online localization also retries a
-waiting LiDAR scan when IMU arrives; map matching uses the actual LIO scan-end
-timestamp rather than a substituted callback timestamp.
+Rejections preserve cloud and time queue pairing. Backwards RoboSense
+headers can occur while the last retained point still advances. Count
+published, received, synchronized, explicitly skipped, seeded and corrected
+scans separately. Both mapping and localization retry a waiting LiDAR scan
+on IMU arrival in online and offline operation. Map matching uses the LIO
+scan-end timestamp. The detailed log reports synchronization totals and
+pending inputs at shutdown. Queue summaries give completed and evicted
+counts, high-water marks and time from insertion to worker pickup. These
+times exclude sensor delivery and processing after pickup.
 
 ### Optional mapping input recording
 
@@ -168,7 +260,10 @@ Future/unpaired samples and IMUs used only by the separate display predictor are
 not included. This avoids a second subscriber with a different DDS loss pattern.
 
 `SlamInput` stores float XYZ/intensity arrays, double point offsets and IMU values,
-exact scan bounds, format version and sequence ID. The ordinary SQLite/CDR bag
+exact scan bounds, format version and sequence ID. Version 2 appends the
+normalized attitude in xyzw order to each seven-value IMU sample. Four zero
+values indicate absence. The new reader accepts version 1 recordings without
+attitudes. An older version 1 reader cannot replay version 2. The SQLite/CDR bag
 has one synchronized-group message per consumed scan. Its timestamp is scan end,
 increased by one nanosecond only when needed to preserve sequence ordering; the
 native double acquisition times inside the message remain unchanged. Debug replay
@@ -350,8 +445,14 @@ calibration, or the requested spatial resolution.
 Offline mapping saves to `--map_path` at normal bag completion. Online mapping
 uses `/lightning/save_map` (`lightning/srv/SaveMap`) with `map_id`, relative to the
 mapping node's `data/` directory. Wait for the service response before stopping
-the node; queued loop closures must finish before export. A nonempty destination
-is never silently overwritten.
+the node. Saving waits for the sensor and loop workers. If the last accepted
+M20 correction has moved by at least half a map filter cell or rotated by at
+least 0.05 radians since the last keyframe, a final keyframe enters the same
+backend before export. Duplicate saves without new motion create no further
+keyframes. A nonempty destination is rejected. Static tiles retain the point
+that first created each tile, including singleton tiles. Index and tile write
+errors propagate to the caller. Verify all files separately before transfer,
+including the optional recognition index.
 
 | Save response | Meaning |
 |---|---|

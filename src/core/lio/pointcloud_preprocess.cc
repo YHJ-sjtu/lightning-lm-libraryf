@@ -1,5 +1,5 @@
 #include "pointcloud_preprocess.h"
-#include <execution>
+#include <cmath>
 
 #include <glog/logging.h>
 
@@ -30,59 +30,40 @@ void PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 ::SharedP
 
 void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg,
                                    PointCloudType::Ptr &pcl_out) {
-    cloud_out_.clear();
-    cloud_full_.clear();
-
-    int plsize = msg->point_num;
-
-    cloud_out_.reserve(plsize);
-    cloud_full_.resize(plsize);
-
-    std::vector<char> is_valid_pt(plsize, 0);
-    std::vector<uint> index(plsize - 1);
-    for (uint i = 0; i < plsize - 1; ++i) {
-        index[i] = i + 1;  // 从1开始
+    pcl_out->clear();
+    if (msg->point_num != msg->points.size() || point_filter_num_ < 1) {
+        LOG(ERROR) << "Invalid Livox point count or sampling interval";
+        return;
     }
-
-    std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const uint &i) {
-        if ((msg->points[i].line < num_scans_) &&
-            ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00)) {
-            if (i % point_filter_num_ == 0) {
-                cloud_full_[i].x = msg->points[i].x;
-                cloud_full_[i].y = msg->points[i].y;
-                cloud_full_[i].z = msg->points[i].z;
-                cloud_full_[i].intensity = msg->points[i].reflectivity;
-
-                // use curvature as time of each laser points, curvature unit: ms
-                cloud_full_[i].timestamp = msg->points[i].offset_time / double(1000000);
-
-                if ((abs(cloud_full_[i].x - cloud_full_[i - 1].x) > 1e-7) ||
-                    (abs(cloud_full_[i].y - cloud_full_[i - 1].y) > 1e-7) ||
-                    (abs(cloud_full_[i].z - cloud_full_[i - 1].z) > 1e-7) &&
-                        (cloud_full_[i].x * cloud_full_[i].x + cloud_full_[i].y * cloud_full_[i].y +
-                             cloud_full_[i].z * cloud_full_[i].z >
-                         (blind_ * blind_))) {
-                    is_valid_pt[i] = 1;
-                }
-            }
-        }
-    });
-
-    for (uint i = 1; i < plsize; i++) {
-        if (is_valid_pt[i]) {
-            cloud_out_.points.push_back(cloud_full_[i]);
-        }
+    // Preserve the original sampling phase (i > 0 and i % stride == 0).
+    // Compare immutable input points. The previous slot in a decimated
+    // output may never have been written, or may still be in flight.
+    const size_t stride = static_cast<size_t>(point_filter_num_);
+    pcl_out->reserve(msg->points.size() / stride);
+    for (size_t i = stride; i < msg->points.size(); i += stride) {
+        const auto& p = msg->points[i];
+        if (p.line >= num_scans_ || (p.tag & 0x30) > 0x10) continue;
+        const double range2 = p.x * p.x + p.y * p.y + p.z * p.z;
+        if (!std::isfinite(range2) || range2 <= blind_ * blind_) continue;
+        const auto& prev = msg->points[i - 1];
+        if (std::abs(p.x - prev.x) <= 1e-7 && std::abs(p.y - prev.y) <= 1e-7 &&
+            std::abs(p.z - prev.z) <= 1e-7) continue;
+        PointType point;
+        point.x = p.x;
+        point.y = p.y;
+        point.z = p.z;
+        point.data[3] = 1.f;
+        point.intensity = p.reflectivity;
+        point.timestamp = p.offset_time / 1.e6;
+        pcl_out->points.push_back(point);
     }
-
-    cloud_out_.width = cloud_out_.size();
-    cloud_out_.height = 1;
-    cloud_out_.is_dense = false;
-    *pcl_out = cloud_out_;
+    pcl_out->width = pcl_out->size();
+    pcl_out->height = 1;
+    pcl_out->is_dense = false;
 }
 
 void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
     cloud_out_.clear();
-    cloud_full_.clear();
 
     pcl::PointCloud<PointType> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);
@@ -99,7 +80,7 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
         double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
                        pl_orig.points[i].z * pl_orig.points[i].z;
 
-        if (range < (blind_ * blind_)) {
+        if (!std::isfinite(range) || !std::isfinite(pl_orig.points[i].timestamp) || range < (blind_ * blind_)) {
             continue;
         }
 
@@ -121,7 +102,6 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
 
 void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
     cloud_out_.clear();
-    cloud_full_.clear();
 
     pcl::PointCloud<velodyne_ros::Point> pl_orig;
     pcl::fromROSMsg(*msg, pl_orig);

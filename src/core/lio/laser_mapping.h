@@ -13,6 +13,7 @@
 #include "common/options.h"
 #include "core/ivox3d/ivox3d.h"
 #include "core/lio/eskf.hpp"
+#include "core/lio/motion_consistency.h"
 #include "pointcloud_preprocess.h"
 
 #include "livox_ros_driver2/msg/custom_msg.hpp"
@@ -51,7 +52,12 @@ class LaserMapping {
         scan_down_body_ = nullptr;
         scan_undistort_ = nullptr;
         scan_down_world_ = nullptr;
-        LOG(INFO) << "laser mapping deconstruct";
+        LOG(INFO) << "LIO summary: synchronized=" << synchronized_ << " initializing=" << initializing_
+                  << " empty=" << empty_ << " seeds=" << seeds_ << " skipped=" << skipped_
+                  << " sparse=" << sparse_ << " updates=" << updates_ << " zero=" << unmatched_
+                  << " relocked=" << relocked_ << " pending_lidar=" << lidar_buffer_.size()
+                  << " pending_imu=" << imu_buffer_.size() << " lidar_overflow=" << lidar_overflow_
+                  << " imu_overflow=" << imu_overflow_;
     }
 
     /// init without ros
@@ -82,6 +88,9 @@ class LaserMapping {
 
     /// 获取关键帧
     Keyframe::Ptr GetKeyframe() const { return last_kf_; }
+
+    // Include the remaining measured motion when saving a partial segment.
+    bool FlushKeyframe();
 
     /// 获取激光的状态
     NavState GetState() const { return state_point_; }
@@ -125,7 +134,7 @@ class LaserMapping {
     bool LoadParamsFromYAML(const std::string &yaml);
 
     /// 创建关键帧
-    void MakeKF();
+    void MakeKF(const CloudPtr& scan);
     void UpdateIMUPrediction();
 
    private:
@@ -139,6 +148,11 @@ class LaserMapping {
     std::shared_ptr<ImuProcess> p_imu_ = nullptr;                 // imu process
 
     /// local map related
+    std::deque<std::pair<SE3, CloudPtr>> recovery_scans_;
+    double last_correction_ = 0.;
+    CloudPtr pending_scan_;
+    Vec4d scan_attitude_ = Vec4d::Zero();
+    MotionConsistency motion_;
     double filter_size_map_min_ = 0;
 
     /// params
@@ -183,6 +197,8 @@ class LaserMapping {
     int skip_lidar_cnt_ = 0;
 
     /// statistics and flags ///
+    size_t synchronized_ = 0, initializing_ = 0, empty_ = 0, seeds_ = 0, skipped_ = 0, sparse_ = 0;
+    size_t updates_ = 0, unmatched_ = 0, relocked_ = 0, lidar_overflow_ = 0, imu_overflow_ = 0;
     int scan_count_ = 0;
     int publish_count_ = 0;
     bool flg_first_scan_ = true;
@@ -204,6 +220,7 @@ class LaserMapping {
     Vec3d pos_lidar_;  // lidar position after eskf update
     SO3 euler_cur_;    // rotation in euler angles
     bool extrinsic_est_en_ = true;
+    bool use_reflectance_ = false;
     bool use_aa_ = false;  // use anderson acceleration?
 
     std::shared_ptr<ui::PangolinWindow> ui_ = nullptr;

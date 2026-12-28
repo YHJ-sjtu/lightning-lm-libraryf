@@ -104,6 +104,9 @@ CloudPtr VoxelGrid(CloudPtr cloud, float voxel_size) {
     voxel.setInputCloud(cloud);
 
     voxel.filter(*output);
+    // PCL only fills the centroid fields it knows. A post-deskew centroid
+    // has no single acquisition time, just like the sparse path above.
+    for (auto &point : output->points) point.timestamp = 0.0;
     return output;
 }
 

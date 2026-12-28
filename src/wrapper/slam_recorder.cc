@@ -19,6 +19,8 @@
 namespace lightning {
 namespace {
 using Input = msg::SlamInput;
+constexpr size_t kImuWidth = 11;
+constexpr unsigned kInputVersion = 2;
 size_t Bytes(const Input& input) {
     return sizeof(Input) + 4 * input.xyzi.size() + 8 * (input.point_time_ms.size() + input.imu.size());
 }
@@ -51,7 +53,7 @@ struct SlamRecorder::Impl {
         YAML::Node status;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            status["format_version"] = 1;
+            status["format_version"] = kInputVersion;
             status["state"] = complete ? "complete" : (failure.empty() ? "recording" : "incomplete");
             status["complete"] = complete;
             status["error"] = failure;
@@ -102,7 +104,7 @@ struct SlamRecorder::Impl {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     ++written;
-                    imu_written += input->imu.size() / 7;
+                    imu_written += input->imu.size() / kImuWidth;
                     points_written += input->point_time_ms.size();
                     if (written == 1) first_time = input->lidar_begin_time;
                     last_time = input->lidar_end_time;
@@ -163,11 +165,11 @@ void SlamRecorder::Record(const MeasureGroup& input) noexcept {
     try {
         if (!input.scan_ || !FiniteTime(input.lidar_begin_time_) || !FiniteTime(input.lidar_end_time_))
             throw std::runtime_error("invalid synchronized scan");
-        const size_t bytes = sizeof(Input) + input.scan_->size() * 24 + input.imu_.size() * 56;
+        const size_t bytes = sizeof(Input) + input.scan_->size() * 24 + input.imu_.size() * kImuWidth * sizeof(double);
         if (bytes > out.limit || out.pending_bytes > out.limit - bytes)
             throw std::runtime_error("disk writer fell behind the bounded recording buffer");
         auto message = std::make_shared<Input>();
-        message->version = 1;
+        message->version = kInputVersion;
         message->sequence = out.consumed - 1;
         message->lidar_begin_time = input.lidar_begin_time_;
         message->lidar_end_time = input.lidar_end_time_;
@@ -177,11 +179,12 @@ void SlamRecorder::Record(const MeasureGroup& input) noexcept {
             message->xyzi.insert(message->xyzi.end(), {p.x, p.y, p.z, p.intensity});
             message->point_time_ms.push_back(p.timestamp);
         }
-        message->imu.reserve(input.imu_.size() * 7);
+        message->imu.reserve(input.imu_.size() * kImuWidth);
         for (const auto& imu : input.imu_) {
             message->imu.insert(message->imu.end(), {imu->timestamp,
                 imu->linear_acceleration.x(), imu->linear_acceleration.y(), imu->linear_acceleration.z(),
-                imu->angular_velocity.x(), imu->angular_velocity.y(), imu->angular_velocity.z()});
+                imu->angular_velocity.x(), imu->angular_velocity.y(), imu->angular_velocity.z(),
+                imu->attitude[0], imu->attitude[1], imu->attitude[2], imu->attitude[3]});
         }
         out.queue.push_back(std::move(message));
         out.pending_bytes += bytes;
@@ -212,7 +215,8 @@ bool SlamRecorder::Finish() {
 }
 
 MeasureGroup SlamRecorder::Decode(const msg::SlamInput& input) {
-    if (input.version != 1 || input.xyzi.size() % 4 || input.imu.size() % 7 ||
+    const size_t width = input.version == 1 ? 7 : kImuWidth;
+    if ((input.version != 1 && input.version != kInputVersion) || input.xyzi.size() % 4 || input.imu.size() % width ||
         input.xyzi.size() / 4 != input.point_time_ms.size() ||
         !FiniteTime(input.lidar_begin_time) || !FiniteTime(input.lidar_end_time) ||
         input.lidar_end_time < input.lidar_begin_time)
@@ -227,11 +231,17 @@ MeasureGroup SlamRecorder::Decode(const msg::SlamInput& input) {
         p.x = input.xyzi[4*i]; p.y = input.xyzi[4*i+1]; p.z = input.xyzi[4*i+2];
         p.intensity = input.xyzi[4*i+3]; p.timestamp = input.point_time_ms[i];
     }
-    for (size_t i = 0; i < input.imu.size(); i += 7) {
+    for (size_t i = 0; i < input.imu.size(); i += width) {
         auto imu = std::make_shared<IMU>();
         imu->timestamp = input.imu[i];
         imu->linear_acceleration = Vec3d(input.imu[i+1], input.imu[i+2], input.imu[i+3]);
         imu->angular_velocity = Vec3d(input.imu[i+4], input.imu[i+5], input.imu[i+6]);
+        if (input.version == kInputVersion) {
+            imu->attitude = Eigen::Map<const Eigen::Vector4d>(input.imu.data() + i + 7);
+            const double n = imu->attitude.norm();
+            if (!std::isfinite(n) || (n != 0 && std::abs(n - 1) > 1e-6))
+                throw std::runtime_error("invalid recorded IMU attitude");
+        }
         group.imu_.push_back(imu);
     }
     return group;

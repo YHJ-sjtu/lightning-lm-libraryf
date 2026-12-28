@@ -7,6 +7,7 @@
 
 #include <pcl/io/pcd_io.h>
 #include <opencv2/opencv.hpp>
+#include <stdexcept>
 
 namespace lightning {
 
@@ -22,15 +23,15 @@ bool TiledMap::ConvertFromFullPCD(CloudPtr map, const SE3& start_pose, const std
     for (const auto& pt : map->points) {
         Vec2i grid = Pos2Grid(math::ToEigen<float, 2, PointType>(pt));
         auto iter = static_chunks_.find(grid);
-        if (iter != static_chunks_.end()) {
-            iter->second->AddPoint(pt);
-        } else {
+        if (iter == static_chunks_.end()) {
             int id = chunk_id_;
             auto new_chunk = std::make_shared<MapChunk>(id, grid, "");
-            static_chunks_.emplace(grid, new_chunk);
+            iter = static_chunks_.emplace(grid, new_chunk).first;
             id_to_grid_.emplace(id, grid);
             chunk_id_++;
         }
+        // Include the return that created this tile, even for singleton tiles.
+        iter->second->AddPoint(pt);
     }
 
     SaveToBin(false);
@@ -43,6 +44,7 @@ void TiledMap::SaveToBin(bool only_dynamic) {
     if (!only_dynamic) {
         /// 原点+索引
         std::ofstream fout(options_.map_path_ + "/index.txt");
+        if (!fout) throw std::runtime_error("Cannot create tile index in " + options_.map_path_);
         fout << std::setprecision(18) << origin_[0] << " " << origin_[1] << " " << origin_[2] << std::endl;
 
         for (auto& cp : static_chunks_) {
@@ -51,8 +53,9 @@ void TiledMap::SaveToBin(bool only_dynamic) {
             }
 
             std::string filename = options_.map_path_ + "/" + std::to_string(cp.second->id_) + ".pcd";
-            pcl::io::savePCDFileBinaryCompressed(filename,
-                                                 *math::VoxelGrid(cp.second->cloud_, options_.voxel_size_in_chunk_));
+            auto cloud = math::VoxelGrid(cp.second->cloud_, options_.voxel_size_in_chunk_);
+            if (pcl::io::savePCDFileBinaryCompressed(filename, *cloud) < 0)
+                throw std::runtime_error("Cannot save map tile " + filename);
             fout << cp.second->id_ << " " << cp.first[0] << " " << cp.first[1] << " " << filename << std::endl;
         }
 
@@ -65,6 +68,8 @@ void TiledMap::SaveToBin(bool only_dynamic) {
                  << q.z() << " " << q.w() << std::endl;
         }
 
+        fout.close();
+        if (!fout) throw std::runtime_error("Cannot write tile index in " + options_.map_path_);
         return;
     }
 

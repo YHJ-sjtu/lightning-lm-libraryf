@@ -13,6 +13,9 @@
 #include "core/types/edge_se3.h"
 
 namespace lightning {
+namespace miao {
+class EdgeSE3Prior;
+}
 
 /**
  * 基于grid ndt的回环检测
@@ -66,12 +69,16 @@ class LoopClosing {
 
     /// 计算回环候选位姿
     void ComputeLoopCandidates();
+    void SearchLocalLoops();
+    bool local_loops_ = false;
 
     /// 计算单个回环候选
     void ComputeForCandidate(LoopCandidate& c);
 
     /// 优化位姿
     void PoseOptimization();
+    void UpdateHeading();
+    bool SeparatesModes(const LoopCandidate& candidate, const SE3& best, const SE3& other) const;
 
     Options options_;
 
@@ -91,6 +98,7 @@ class LoopClosing {
 
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
+    std::vector<std::shared_ptr<miao::EdgeSE3Prior>> heading_;
 
     LoopClosedCallback loop_cb_;
 };
