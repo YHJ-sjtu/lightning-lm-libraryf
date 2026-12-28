@@ -1,4 +1,28 @@
-# Lightning-LM
+# Lightning-LM · LibraryF
+
+**云深处开源悬赏 3 独立实现** · [原始项目](https://github.com/DeepRoboticsLab/lightning-lm-deep-robotics) · [技术要求](https://developer.deeprobotics.cn/community/t/3-15-000-libraryf/338) · [实现说明](doc/implementation.md) · [许可](LICENSE.txt)
+
+本版调整扫描同步、惯性预测、断流重配准和回环一致性检查，保留原始传感器外参及六自由度。主楼几何和弯道重访已通过同图工作站复测。M20 实机新路线仍待验证。
+
+请从本仓库的 **Releases → `libraryf-v1`** 获取中文技术报告和复现包。复测目标为标签 `libraryf-source-v1`。当前版本仅在该源码基础上增加这段入口说明。下方七场景展示和上游历史验证记录均由原项目提供。
+
+<details>
+<summary>核对版本及源码差异 · Verify the tested snapshot</summary>
+
+This independent implementation addresses the LibraryF mapping task. Workstation validation covers the main building and the upper return on the same reconstruction. On-robot validation with previously unseen data remains open.
+
+The tags identify the upstream snapshot and the tested source independently of Git author metadata. Run the following commands in a full clone with tags.
+
+```bash
+cd ~/lightning-lm-libraryf
+git rev-parse 'libraryf-source-v1^{tree}'
+git diff --stat upstream-9eb9f93 libraryf-source-v1
+git diff --name-only libraryf-source-v1 libraryf-v1
+```
+
+Expected source tree `41cd7a420c0cf46f4f73c9ace23ae8a3677dab85`. The final command lists only `README.md`. The baseline snapshot matches upstream commit `9eb9f9381ca5aea8d3d0008a3ca94e6265c9ecbf`. For a build, use section 1 below. Keep workstation replay and on-robot validation separate.
+
+</details>
 
 [![Discord](https://img.shields.io/badge/-Discord-5865F2?style=flat&logo=Discord&logoColor=white)](https://discord.gg/gdM9mQutC8)
 
